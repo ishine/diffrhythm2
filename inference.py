@@ -17,9 +17,11 @@ import torchaudio
 import argparse
 import json
 import os
+import re
 from tqdm import tqdm
 import random
 import pedalboard
+import numpy as np
 
 from muq import MuQMuLan
 from diffrhythm2.cfm import CFM
@@ -72,7 +74,7 @@ def prepare_model(repo_id, device):
     )
     diffrhythm2_config_path = hf_hub_download(
         repo_id=repo_id,
-        filename="model.json",
+        filename="config.json",
         local_dir="./ckpt",
         local_files_only=False,
     )
@@ -123,18 +125,42 @@ def prepare_model(repo_id, device):
     return diffrhythm2, mulan, lrc_tokenizer, decoder
 
 
+STRUCT_PATTERN = re.compile(r'^\[.*?\]$')
+    
 def parse_lyrics(lyrics: str):
     lyrics_with_time = []
     lyrics = lyrics.split("\n")
+    get_start = False
     for line in lyrics:
-        struct_idx = STRUCT_INFO.get(line, None)
-        if struct_idx is not None:
-            lyrics_with_time.append([struct_idx, STRUCT_INFO['[stop]']])
+        line = line.strip()
+        if not line:
+            continue
+        struct_flag = STRUCT_PATTERN.match(line)
+        if struct_flag:
+            struct_idx = STRUCT_INFO.get(line.lower(), None)
+            if struct_idx is not None:
+                if struct_idx == STRUCT_INFO['[start]']:
+                    get_start = True
+                lyrics_with_time.append([struct_idx, STRUCT_INFO['[stop]']])
+            else:
+                continue
         else:
             tokens = lrc_tokenizer.encode(line.strip())
             tokens = tokens + [STRUCT_INFO['[stop]']]
             lyrics_with_time.append(tokens)
+    if len(lyrics_with_time) != 0 and not get_start:
+        lyrics_with_time = [[STRUCT_INFO['[start]'], STRUCT_INFO['[stop]']]] + lyrics_with_time
     return lyrics_with_time
+
+def make_fake_stereo(audio, sampling_rate):
+    left_channel = audio
+    right_channel = audio.copy()
+    right_channel = right_channel * 0.8
+    delay_samples = int(0.01 * sampling_rate)
+    right_channel = np.roll(right_channel, delay_samples)
+    right_channel[:,:delay_samples] = 0
+    stereo_audio = np.concatenate([left_channel, right_channel], axis=0)
+    return stereo_audio
     
 
 def inference(
@@ -148,6 +174,7 @@ def inference(
         cfg_strength,
         sample_steps=32,
         process_bar=True,
+        fake_stereo=True,
     ):
     with torch.inference_mode():
         latent = model.sample_block_cache(
@@ -163,9 +190,15 @@ def inference(
 
         basename = f"{song_name}.mp3"
         output_path = os.path.join(output_dir, basename)
+
+        num_channels = 1
+        audio = audio.float().cpu().numpy().squeeze()[None, :]
+        if fake_stereo:
+            audio = make_fake_stereo(audio, decoder.h.sampling_rate)
+            num_channels = 2
         
-        with pedalboard.io.AudioFile(output_path, "w", decoder.h.sampling_rate) as f:
-            f.write(audio.float().cpu().numpy().squeeze()[None, :])
+        with pedalboard.io.AudioFile(output_path, "w", decoder.h.sampling_rate, num_channels) as f:
+            f.write(audio)
 
 
 if __name__ == "__main__":
@@ -178,6 +211,7 @@ if __name__ == "__main__":
     parser.add_argument('--cfg-strength', type=float, default=2.0)
     parser.add_argument('--max-secs', type=float, default=210.0)
     parser.add_argument('--steps', type=int, default=16)
+    parser.add_argument('--fake-stereo', type=bool, default=True)
 
     args = parser.parse_args()
     
@@ -242,6 +276,7 @@ if __name__ == "__main__":
             song_name=song_name,
             sample_steps=args.steps,
             cfg_strength=cfg_strength,
+            fake_stereo=args.fake_stereo,
         )
 
 
